@@ -2285,6 +2285,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 ws->lsp_overrides++;
             }
         }
+        /* Match the sequential pipeline: a resolver-only call may emit an
+         * exact LSP target, but never falls back to generic textual matching. */
+        if (call->resolver_only && (!res.qualified_name || !res.qualified_name[0])) {
+            continue;
+        }
         /* #1085: fall back to the registry resolver whenever the LSP did not
          * yield a gbuf-resolvable target — whether no LSP resolution existed,
          * OR the LSP was confident but its callee_qn isn't a node in the gbuf

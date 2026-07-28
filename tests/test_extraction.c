@@ -944,6 +944,64 @@ TEST(elixir_function) {
     PASS();
 }
 
+TEST(elixir_lexical_identity_and_conservative_resolution) {
+    CBMFileResult *r = extract("defmodule Aegis.Dispatch do\n"
+                               "  def resume_session_with_response(id, response), do: {id, response}\n"
+                               "  def resume_session_with_response(id, response), do: {id, response}\n"
+                               "\n"
+                               "  def decide(id) do\n"
+                               "    resume_session_with_response(id, :approved)\n"
+                               "  end\n"
+                               "\n"
+                               "  def configured(mod) do\n"
+                               "    apply(mod, :resume_session_with_response, [1, :approved])\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_ELIXIR, "t", "dispatch.ex");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    int resume_defs = 0;
+    int exact_resolution = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        CBMDefinition *def = &r->defs.items[i];
+        if (def->name && strcmp(def->name, "resume_session_with_response") == 0) {
+            resume_defs++;
+            ASSERT_STR_EQ(def->qualified_name, "t.Aegis.Dispatch.resume_session_with_response/2");
+            ASSERT_EQ(def->param_count, 2);
+        }
+    }
+    ASSERT_EQ(resume_defs, 1); /* multi-clause defs coalesce by module/name/arity */
+
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->caller_qn && rc->callee_qn &&
+            strcmp(rc->caller_qn, "t.Aegis.Dispatch.decide/1") == 0 &&
+            strcmp(rc->callee_qn, "t.Aegis.Dispatch.resume_session_with_response/2") == 0) {
+            exact_resolution++;
+        }
+    }
+    ASSERT_EQ(exact_resolution, 1);
+
+    int dynamic_apply_seen = 0;
+    int direct_call_seen = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        CBMCall *call = &r->calls.items[i];
+        if (call->callee_name && strcmp(call->callee_name, "resume_session_with_response") == 0) {
+            direct_call_seen++;
+            ASSERT_EQ(call->arg_count, 2);
+        }
+        if (call->callee_name && strcmp(call->callee_name, "apply") == 0) {
+            dynamic_apply_seen++;
+            ASSERT_TRUE(call->resolver_only);
+        }
+    }
+    ASSERT_EQ(direct_call_seen, 1);
+    ASSERT_EQ(dynamic_apply_seen, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Haskell --- */
 TEST(haskell_function) {
     CBMFileResult *r = extract("add :: Int -> Int -> Int\nadd x y = x + y\n\nmultiply :: Int -> "
@@ -4780,6 +4838,7 @@ SUITE(extraction) {
 
     /* Functional */
     RUN_TEST(elixir_function);
+    RUN_TEST(elixir_lexical_identity_and_conservative_resolution);
     RUN_TEST(haskell_function);
     RUN_TEST(ocaml_function);
     RUN_TEST(erlang_function);

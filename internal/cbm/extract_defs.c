@@ -4529,6 +4529,117 @@ static TSNode elixir_call_args(TSNode node) {
     return args;
 }
 
+/* The Elixir grammar represents a function head as a nested call. Count its
+ * named arguments so the graph identity is module.function/arity. Defaults
+ * intentionally retain their declared arity: calls through an omitted default
+ * stay unresolved until default-argument expansion has a dedicated rule. */
+static int elixir_head_arity(CBMExtractCtx *ctx, TSNode declaration) {
+    /* The grammar has several argument-node shapes; the full function-head
+     * source span is stable across all of them. Count only terms inside its
+     * first parenthesized parameter list. */
+    uint32_t start = ts_node_start_byte(declaration);
+    uint32_t end = ts_node_end_byte(declaration);
+    if (!ctx->source || start >= end || end > (uint32_t)ctx->source_len) {
+        return 0;
+    }
+    /* The grammar can truncate a repeated one-line clause at the function
+     * name. Its source line still contains the authoritative head. */
+    uint32_t line_end = start;
+    while (line_end < (uint32_t)ctx->source_len && ctx->source[line_end] != '\n') {
+        line_end++;
+    }
+    if (line_end > end) {
+        end = line_end;
+    }
+    int depth = 0;
+    int count = 0;
+    bool token = false;
+    bool in_params = false;
+    char quote = '\0';
+    for (uint32_t i = start; i < end; i++) {
+        char c = ctx->source[i];
+        if (!in_params) {
+            if (c == '(') {
+                in_params = true;
+                depth = 1;
+            }
+            continue;
+        }
+        if (quote) {
+            if (c == '\\' && i + 1 < end) {
+                i++;
+            } else if (c == quote) {
+                quote = '\0';
+            }
+            token = true;
+            continue;
+        }
+        if (c == '\'' || c == '\"') {
+            quote = c;
+            token = true;
+        } else if (c == '(' || c == '[' || c == '{') {
+            depth++;
+        } else if (c == ')' || c == ']' || c == '}') {
+            depth--;
+            if (depth == 0) {
+                return token ? count + 1 : count;
+            }
+        } else if (c == ',' && depth == 1) {
+            if (token) {
+                count++;
+                token = false;
+            }
+        } else if (depth == 1 && !isspace((unsigned char)c)) {
+            token = true;
+        }
+    }
+    return 0;
+}
+
+/* Return the innermost emitted defmodule containing node. Definition extraction
+ * reaches a parent defmodule before its body, so source spans give us lexical
+ * module scope without adding a second AST walker or a file-global scope map. */
+static const char *elixir_enclosing_module_qn(CBMExtractCtx *ctx, TSNode node) {
+    uint32_t line = ts_node_start_point(node).row + TS_LINE_OFFSET;
+    const char *best = NULL;
+    uint32_t best_span = UINT32_MAX;
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        const CBMDefinition *def = &ctx->result->defs.items[i];
+        if (!def->label || strcmp(def->label, "Class") != 0 || !def->qualified_name ||
+            def->start_line > line || def->end_line < line) {
+            continue;
+        }
+        uint32_t span = def->end_line - def->start_line;
+        if (!best || span < best_span) {
+            best = def->qualified_name;
+            best_span = span;
+        }
+    }
+    return best;
+}
+
+static const CBMDefinition *elixir_existing_def_at(CBMExtractCtx *ctx, const char *label,
+                                                    uint32_t start_line) {
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        const CBMDefinition *def = &ctx->result->defs.items[i];
+        if (def->label && strcmp(def->label, label) == 0 && def->start_line == start_line) {
+            return def;
+        }
+    }
+    return NULL;
+}
+
+static bool elixir_function_qn_exists(CBMExtractCtx *ctx, const char *qualified_name) {
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        const CBMDefinition *def = &ctx->result->defs.items[i];
+        if (def->label && strcmp(def->label, "Function") == 0 && def->qualified_name &&
+            strcmp(def->qualified_name, qualified_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Handle Elixir def/defp/defmacro — extract function definition.
 static void extract_elixir_func_def(CBMExtractCtx *ctx, TSNode node, const char *macro) {
     CBMArena *a = ctx->arena;
@@ -4553,14 +4664,26 @@ static void extract_elixir_func_def(CBMExtractCtx *ctx, TSNode node, const char 
         return;
     }
 
+    const char *module_qn = elixir_enclosing_module_qn(ctx, node);
+    if (!module_qn || !module_qn[0]) {
+        return; /* top-level executable expressions have no static module owner */
+    }
+    int arity = elixir_head_arity(ctx, node);
+    const char *qualified_name = cbm_arena_sprintf(a, "%s.%s/%d", module_qn, name, arity);
+    if (!qualified_name || elixir_function_qn_exists(ctx, qualified_name)) {
+        return; /* multi-clause defs share one logical module.function/arity node */
+    }
+
     CBMDefinition def;
     memset(&def, 0, sizeof(def));
     def.name = name;
-    def.qualified_name = cbm_fqn_compute(a, ctx->project, ctx->rel_path, name);
+    def.qualified_name = qualified_name;
     def.label = "Function";
     def.file_path = ctx->rel_path;
+    def.parent_class = module_qn;
     def.start_line = ts_node_start_point(node).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
+    def.param_count = arity;
     def.is_exported = (strcmp(macro, "def") == 0 || strcmp(macro, "defmacro") == 0);
     cbm_defs_push(&ctx->result->defs, a, def);
 }
@@ -4581,13 +4704,24 @@ static TSNode emit_elixir_module_class(CBMExtractCtx *ctx, TSNode cur) {
     if (!name || !name[0]) {
         return null_node;
     }
+    uint32_t start_line = ts_node_start_point(cur).row + TS_LINE_OFFSET;
+    if (elixir_existing_def_at(ctx, "Class", start_line)) {
+        return cbm_find_child_by_kind(cur, "do_block");
+    }
+    const char *parent_qn = elixir_enclosing_module_qn(ctx, cur);
+    const char *module_qn = parent_qn && parent_qn[0]
+                                ? cbm_arena_sprintf(a, "%s.%s", parent_qn, name)
+                                : cbm_arena_sprintf(a, "%s.%s", ctx->project, name);
+    if (!module_qn || !module_qn[0]) {
+        return null_node;
+    }
     CBMDefinition def;
     memset(&def, 0, sizeof(def));
     def.name = name;
-    def.qualified_name = cbm_fqn_compute(a, ctx->project, ctx->rel_path, name);
+    def.qualified_name = module_qn;
     def.label = "Class";
     def.file_path = ctx->rel_path;
-    def.start_line = ts_node_start_point(cur).row + TS_LINE_OFFSET;
+    def.start_line = start_line;
     def.end_line = ts_node_end_point(cur).row + TS_LINE_OFFSET;
     def.is_exported = true;
     cbm_defs_push(&ctx->result->defs, a, def);

@@ -429,6 +429,28 @@ static bool perl_is_identifier_callee(const char *name) {
     return true;
 }
 
+/* A function head such as `def run(value)` is a nested `call` in the
+ * tree-sitter Elixir grammar. It declares `run/1`; it is not a runtime call. */
+static bool elixir_is_declaration_head(TSNode node, const char *source) {
+    TSNode args = ts_node_parent(node);
+    if (ts_node_is_null(args) || strcmp(ts_node_type(args), "arguments") != 0) {
+        return false;
+    }
+    TSNode outer = ts_node_parent(args);
+    if (ts_node_is_null(outer) || strcmp(ts_node_type(outer), "call") != 0 ||
+        ts_node_child_count(outer) == 0) {
+        return false;
+    }
+    TSNode macro_node = ts_node_child(outer, 0);
+    uint32_t start = ts_node_start_byte(macro_node);
+    uint32_t end = ts_node_end_byte(macro_node);
+    size_t len = end > start ? (size_t)(end - start) : 0;
+    return (len == 3 && strncmp(source + start, "def", len) == 0) ||
+           (len == 4 && strncmp(source + start, "defp", len) == 0) ||
+           (len == 8 && strncmp(source + start, "defmacro", len) == 0) ||
+           (len == 11 && strncmp(source + start, "defdelegate", len) == 0);
+}
+
 // Callee extraction for scripting languages (Elixir, Perl, PHP, Kotlin, MATLAB).
 static char *extract_scripting_callee(CBMArena *a, TSNode node, const char *source,
                                       CBMLanguage lang, const char *nk) {
@@ -436,7 +458,17 @@ static char *extract_scripting_callee(CBMArena *a, TSNode node, const char *sour
         TSNode first = ts_node_child(node, 0);
         const char *fk = ts_node_type(first);
         if (strcmp(fk, "identifier") == 0 || strcmp(fk, "dot") == 0) {
-            return cbm_node_text(a, first, source);
+            char *callee = cbm_node_text(a, first, source);
+            /* These forms shape the compile-time environment or declare code.
+             * They are not runtime calls and must never enter CALLS resolution. */
+            if (callee && (strcmp(callee, "def") == 0 || strcmp(callee, "defp") == 0 ||
+                           strcmp(callee, "defmacro") == 0 || strcmp(callee, "defmodule") == 0 ||
+                           strcmp(callee, "defdelegate") == 0 || strcmp(callee, "alias") == 0 ||
+                           strcmp(callee, "import") == 0 || strcmp(callee, "require") == 0 ||
+                           strcmp(callee, "use") == 0)) {
+                return NULL;
+            }
+            return callee;
         }
         return NULL;
     }
@@ -1538,6 +1570,56 @@ static void process_keyword_arg(CBMExtractCtx *ctx, TSNode arg_node, CBMCallArg 
 /* Extract all arguments from a call expression into call->args[]. */
 static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
     uint32_t argc = ts_node_named_child_count(args);
+    if (ctx->language == CBM_LANG_ELIXIR && argc == 0) {
+        /* The vendored grammar can expose an Elixir argument list with only
+         * anonymous children. Preserve arity for the native resolver without
+         * inventing argument values or changing other languages. */
+        uint32_t start = ts_node_start_byte(args);
+        uint32_t end = ts_node_end_byte(args);
+        /* `arguments` may include its parentheses or just the contents in the
+         * vendored grammar. Treat the latter as already inside the list. */
+        int depth = 1;
+        for (uint32_t i = start; ctx->source && i < end && i < (uint32_t)ctx->source_len; i++) {
+            if (isspace((unsigned char)ctx->source[i])) {
+                continue;
+            }
+            if (ctx->source[i] == '(') {
+                depth = 0;
+            }
+            break;
+        }
+        bool token = false;
+        char quote = '\0';
+        for (uint32_t i = start; ctx->source && i < end && i < (uint32_t)ctx->source_len; i++) {
+            char c = ctx->source[i];
+            if (quote) {
+                if (c == '\\' && i + 1 < end) {
+                    i++;
+                } else if (c == quote) {
+                    quote = '\0';
+                }
+                token = true;
+            } else if (c == '\'' || c == '\"') {
+                quote = c;
+                token = true;
+            } else if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+            } else if (c == ',' && depth == 1) {
+                if (token && call->arg_count < CBM_MAX_CALL_ARGS) {
+                    call->arg_count++;
+                    token = false;
+                }
+            } else if (depth == 1 && !isspace((unsigned char)c)) {
+                token = true;
+            }
+        }
+        if (token && call->arg_count < CBM_MAX_CALL_ARGS) {
+            call->arg_count++;
+        }
+        return;
+    }
     int positional_idx = 0;
     for (uint32_t ai = 0; ai < argc && call->arg_count < CBM_MAX_CALL_ARGS; ai++) {
         TSNode arg_node = ts_node_named_child(args, ai);
@@ -2139,6 +2221,10 @@ void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Walk
         return;
     }
 
+    if (ctx->language == CBM_LANG_ELIXIR && elixir_is_declaration_head(node, ctx->source)) {
+        return;
+    }
+
     if (cbm_kind_in_set(node, spec->call_node_types)) {
         char *callee = extract_callee_name(ctx->arena, node, ctx->source, ctx->language);
 
@@ -2210,6 +2296,12 @@ void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Walk
                 strcmp(ts_node_type(node), "method_call_expression") == 0) {
                 call.is_method = true;
             }
+            /* Elixir's lexical aliases, imports, macros, and dynamic dispatch
+             * make generic short-name resolution unsafe. The native resolver
+             * may emit an exact target; a miss is intentionally no edge. */
+            if (ctx->language == CBM_LANG_ELIXIR) {
+                call.resolver_only = true;
+            }
             // TS/JS/TSX receiver-aware guard (#592/#606 direction; same intent
             // as the Perl flag above). Flag a member call x.foo() whose receiver
             // is NOT `this`/`super`. When the TS-LSP cannot resolve the receiver
@@ -2235,6 +2327,10 @@ void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Walk
             }
 
             TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
+            if (ts_node_is_null(args) && ctx->language == CBM_LANG_ELIXIR &&
+                ts_node_child_count(node) > 1) {
+                args = ts_node_child(node, 1);
+            }
             // ObjectScript stores args under oref_method/method_args, not the
             // generic "arguments" field.
             if (ts_node_is_null(args) && (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||

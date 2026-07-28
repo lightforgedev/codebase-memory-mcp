@@ -57,7 +57,8 @@ static inline const char *cbm_lsp_bare_segment(const char *name) {
          * closes the `->` arrow (preceded by '-'); a bare '>' closes a template
          * argument list ("identity<int>") and must NOT split, else the segment
          * would be the empty string after the trailing '>'. */
-        if (*p == '.' || *p == ':' || (*p == '>' && p != name && p[-1] == '-')) {
+        if (*p == '.' || *p == ':' ||
+            (*p == '>' && p != name && p[-1] == '-')) {
             seg = p + SKIP_ONE;
         }
     }
@@ -89,6 +90,22 @@ static inline const char *cbm_pipeline_qn_class_method_tail(const char *qn) {
 
 static inline const char *cbm_pipeline_call_callee_leaf(const char *callee_name) {
     return cbm_lsp_bare_segment(callee_name);
+}
+
+/* Elixir QNs include `/arity` after the function name. It is identity-bearing
+ * for target selection, but not part of the textual call spelling used by the
+ * shared LSP join. Compare leaves after stripping that suffix without making
+ * `/` a generic segment separator (`foo/2` must not become `2`). */
+static inline bool cbm_pipeline_lsp_callee_leaf_eq(const char *resolved_qn,
+                                                   const char *call_name) {
+    const char *resolved = cbm_lsp_bare_segment(resolved_qn);
+    const char *call = cbm_lsp_bare_segment(call_name);
+    if (!resolved || !call) {
+        return false;
+    }
+    size_t resolved_len = strcspn(resolved, "/");
+    size_t call_len = strcspn(call, "/");
+    return resolved_len == call_len && strncmp(resolved, call, resolved_len) == 0;
 }
 
 /* Gate for the unique-`Class.method`-tail fallbacks below. Tail-matching by
@@ -150,7 +167,6 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution(
         if (strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
             continue;
         }
-        const char *short_name = cbm_lsp_bare_segment(rc->callee_qn);
         /* The call's callee_name is receiver-qualified for method/qualified
          * calls ("c.inc", "A.Helper", "Math::square", "p->run"); the LSP
          * records the resolved class-qualified callee_qn ("Class.inc"). Compare
@@ -160,7 +176,7 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution(
          * type-aware LSP strategy to the weaker textual registry. Free-function
          * calls (bare callee_name) are unaffected. */
         const char *call_short = cbm_lsp_bare_segment(call->callee_name);
-        if (strcmp(short_name, call_short) != 0) {
+        if (!cbm_pipeline_lsp_callee_leaf_eq(rc->callee_qn, call->callee_name)) {
             /* Indirect/implicit resolution: the textual callee differs from the
              * resolved callee_qn's short name. A function-pointer / DLL call's
              * callee is the pointer name (`fp`); a C++ destructor's only textual

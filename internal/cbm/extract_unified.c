@@ -193,7 +193,17 @@ static const char *compute_elixir_func_qn(CBMExtractCtx *ctx, TSNode node) {
     if (!name || !name[0]) {
         return NULL;
     }
-    return cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, name);
+    /* Definitions have already been extracted. Reuse their lexical QN rather
+     * than duplicating module-scope/arity logic in the unified call walker. */
+    uint32_t start_line = ts_node_start_point(node).row + TS_LINE_OFFSET;
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        const CBMDefinition *def = &ctx->result->defs.items[i];
+        if (def->label && strcmp(def->label, "Function") == 0 && def->name &&
+            strcmp(def->name, name) == 0 && def->start_line == start_line) {
+            return def->qualified_name;
+        }
+    }
+    return NULL;
 }
 
 /* Resolve a CFML tag-function's QN for scope tracking. A <cffunction name="foo">

@@ -485,6 +485,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
         }
     }
 
+    /* Some languages supply enough static semantics to prove a target but
+     * must not inherit the generic short-name/suffix heuristic on a miss.
+     * Keep this after the LSP override so exact resolver output still wins. */
+    if (call->resolver_only) {
+        return 0;
+    }
+
     /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the service
      * signal lives in the callee_name. The registry can mis-resolve such a call
      * to a spurious builtin short-name match (e.g. `requests.get` ->
