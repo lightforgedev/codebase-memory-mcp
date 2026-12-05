@@ -6,6 +6,7 @@
 #ifdef __APPLE__
 
 #include <errno.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/acl.h>
 
@@ -34,8 +35,36 @@ bool cbm_macos_extended_acl_fd_is_empty(int fd) {
     return entry_result == -1 && entry_error == EINVAL && free_result == 0;
 }
 
-bool cbm_macos_extended_acl_fd_is_deny_only(int fd) {
-    if (fd < 0) {
+static bool macos_acl_allow_entry_is_traverse_only(acl_entry_t entry) {
+    acl_permset_mask_t perm_mask = 0;
+    if (acl_get_permset_mask_np(entry, &perm_mask) != 0) {
+        return false;
+    }
+    if ((perm_mask & ~(acl_permset_mask_t)ACL_SEARCH) != 0) {
+        return false;
+    }
+
+    acl_flagset_t flags = NULL;
+    if (acl_get_flagset_np(entry, &flags) != 0 || !flags) {
+        return false;
+    }
+    static const acl_flag_t propagation_flags[] = {
+        ACL_ENTRY_FILE_INHERIT,
+        ACL_ENTRY_DIRECTORY_INHERIT,
+        ACL_ENTRY_ONLY_INHERIT,
+    };
+    for (size_t index = 0; index < sizeof(propagation_flags) / sizeof(propagation_flags[0]);
+         index++) {
+        if (acl_get_flag_np(flags, propagation_flags[index]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cbm_macos_extended_acl_fd_is_deny_or_traverse_only(int fd) {
+    struct stat status;
+    if (fd < 0 || fstat(fd, &status) != 0 || !S_ISDIR(status.st_mode)) {
         return false;
     }
 
@@ -63,7 +92,18 @@ bool cbm_macos_extended_acl_fd_is_deny_only(int fd) {
             break;
         }
         acl_tag_t tag = (acl_tag_t)0;
-        if (acl_get_tag_type(entry, &tag) != 0 || tag != ACL_EXTENDED_DENY) {
+        if (acl_get_tag_type(entry, &tag) != 0) {
+            safe = false;
+            break;
+        }
+        if (tag == ACL_EXTENDED_DENY) {
+            /* Explicit DENY entries only restrict access. */
+        } else if (tag == ACL_EXTENDED_ALLOW) {
+            if (!macos_acl_allow_entry_is_traverse_only(entry)) {
+                safe = false;
+                break;
+            }
+        } else {
             safe = false;
             break;
         }
@@ -93,7 +133,7 @@ bool cbm_macos_extended_acl_fd_is_empty(int fd) {
     return fd >= 0;
 }
 
-bool cbm_macos_extended_acl_fd_is_deny_only(int fd) {
+bool cbm_macos_extended_acl_fd_is_deny_or_traverse_only(int fd) {
     return fd >= 0;
 }
 

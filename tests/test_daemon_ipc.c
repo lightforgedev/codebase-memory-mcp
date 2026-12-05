@@ -50,6 +50,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include "foundation/macos_acl.h"
 #include <membership.h>
 #include <sys/acl.h>
 #endif
@@ -256,6 +257,60 @@ static int ipc_test_macos_set_mutating_acl(const char *path, bool inheritable) {
 
 static int ipc_test_macos_set_deny_acl(const char *path, bool inheritable) {
     return ipc_test_macos_set_directory_acl(path, inheritable, ACL_EXTENDED_DENY);
+}
+
+typedef struct {
+    acl_tag_t tag;
+    acl_permset_mask_t perm_mask;
+    acl_flag_t flag;
+} ipc_test_macos_acl_spec_t;
+
+static int ipc_test_macos_set_acl_entries(const char *path, const ipc_test_macos_acl_spec_t *specs,
+                                          size_t spec_count) {
+    if (!path || path[0] == '\0' || !specs || spec_count == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    acl_t acl = acl_init((int)spec_count);
+    bool built = acl != NULL;
+    gid_t foreign_group = getegid() == (gid_t)0 ? (gid_t)1 : (gid_t)0;
+    uuid_t foreign_group_uuid = {0};
+    int membership_result = built ? mbr_gid_to_uuid(foreign_group, foreign_group_uuid) : 0;
+    if (built && membership_result != 0) {
+        errno = membership_result;
+        built = false;
+    }
+
+    for (size_t index = 0; built && index < spec_count; index++) {
+        acl_entry_t entry = NULL;
+        acl_flagset_t flags = NULL;
+        built = acl_create_entry(&acl, &entry) == 0 && entry &&
+                (specs[index].tag == ACL_EXTENDED_ALLOW || specs[index].tag == ACL_EXTENDED_DENY) &&
+                acl_set_tag_type(entry, specs[index].tag) == 0 &&
+                acl_set_qualifier(entry, foreign_group_uuid) == 0 &&
+                acl_set_permset_mask_np(entry, specs[index].perm_mask) == 0;
+        if (built && specs[index].flag != (acl_flag_t)0) {
+            built = acl_get_flagset_np(entry, &flags) == 0 && flags &&
+                    acl_clear_flags_np(flags) == 0 &&
+                    acl_add_flag_np(flags, specs[index].flag) == 0 &&
+                    acl_set_flagset_np(entry, flags) == 0;
+        }
+    }
+    built = built && acl_valid(acl) == 0;
+
+    errno = built ? 0 : errno;
+    int result = built ? acl_set_file(path, ACL_TYPE_EXTENDED, acl) : -1;
+    int saved_error = errno;
+    if (acl && acl_free(acl) != 0 && result == 0) {
+        result = -1;
+        saved_error = errno;
+    }
+    errno = saved_error;
+    if (result == 0) {
+        return 1;
+    }
+    return saved_error == ENOTSUP || saved_error == EOPNOTSUPP ? 0 : -1;
 }
 
 /* An ACL-less existing path is reported by Darwin either as an empty ACL or,
@@ -4195,6 +4250,298 @@ TEST(daemon_ipc_macos_lock_acl_injection_invalidates_retained_startup) {
     ASSERT_FALSE(prepared);
     PASS();
 }
+
+TEST(daemon_ipc_macos_allows_traverse_only_ancestor_acl) {
+    static const char key[] = "cc33dd44ee55ff66";
+    static const ipc_test_macos_acl_spec_t ancestor_specs[] = {
+        {ACL_EXTENDED_DENY, (acl_permset_mask_t)ACL_DELETE, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, (acl_flag_t)0},
+    };
+    char parent[TEST_PATH_CAP] = {0};
+    char cache[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    struct stat parent_before = {0};
+    struct stat parent_after = {0};
+    struct stat cache_status = {0};
+    struct stat runtime_status = {0};
+    cbm_daemon_ipc_endpoint_t *endpoint = NULL;
+
+    bool parent_ok = ipc_test_parent_new(parent, "mac-acl-traverse-ok");
+    bool parent_mode_set = parent_ok && chmod(parent, 0750) == 0;
+    int acl_fixture =
+        parent_mode_set
+            ? ipc_test_macos_set_acl_entries(parent, ancestor_specs,
+                                             sizeof(ancestor_specs) / sizeof(ancestor_specs[0]))
+            : -1;
+    if (acl_fixture == 0) {
+        ipc_test_remove_flat_dir(parent);
+        SKIP_PLATFORM("macOS fixture filesystem has no extended ACL support");
+    }
+
+    int cache_written =
+        acl_fixture == 1 ? snprintf(cache, sizeof(cache), "%s/cache", parent) : -1;
+    bool cache_created =
+        cache_written > 0 && cache_written < (int)sizeof(cache) && mkdir(cache, 0700) == 0;
+    int parent_entries_before =
+        cache_created ? ipc_test_macos_extended_acl_entry_count(parent) : -1;
+    bool snapshot_before = parent_entries_before == 2 && lstat(parent, &parent_before) == 0;
+
+    bool cache_secured = snapshot_before && cbm_daemon_ipc_private_directory_secure(cache);
+    bool cache_private = cache_secured && lstat(cache, &cache_status) == 0 &&
+                         S_ISDIR(cache_status.st_mode) && (cache_status.st_mode & 07777) == 0700;
+    int cache_acl_entries = cache_secured ? ipc_test_macos_extended_acl_entry_count(cache) : -1;
+
+    if (cache_secured) {
+        endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+    }
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    bool runtime_private = runtime_dir[0] != '\0' && lstat(runtime_dir, &runtime_status) == 0 &&
+                           S_ISDIR(runtime_status.st_mode) &&
+                           (runtime_status.st_mode & 07777) == 0700;
+    int runtime_acl_entries =
+        runtime_dir[0] != '\0' ? ipc_test_macos_extended_acl_entry_count(runtime_dir) : -1;
+
+    int parent_entries_after = ipc_test_macos_extended_acl_entry_count(parent);
+    bool parent_unchanged = lstat(parent, &parent_after) == 0 &&
+                            parent_before.st_dev == parent_after.st_dev &&
+                            parent_before.st_ino == parent_after.st_ino &&
+                            (parent_after.st_mode & 07777) == 0750 &&
+                            parent_entries_after == parent_entries_before;
+
+    bool endpoint_created = endpoint != NULL;
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    if (cache_created) {
+        (void)rmdir(cache);
+    }
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_TRUE(parent_mode_set);
+    ASSERT_EQ(acl_fixture, 1);
+    ASSERT_TRUE(cache_created);
+    ASSERT_TRUE(snapshot_before);
+    ASSERT_TRUE(cache_secured);
+    ASSERT_TRUE(cache_private);
+    ASSERT_EQ(cache_acl_entries, 0);
+    ASSERT_TRUE(endpoint_created);
+    ASSERT_TRUE(runtime_private);
+    ASSERT_EQ(runtime_acl_entries, 0);
+    ASSERT_TRUE(parent_unchanged);
+    PASS();
+}
+
+TEST(daemon_ipc_macos_rejects_non_traverse_allow_acl_on_ancestor) {
+    static const ipc_test_macos_acl_spec_t forbidden_cases[] = {
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)(ACL_SEARCH | ACL_LIST_DIRECTORY), (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_READ_DATA, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_WRITE_DATA, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_ADD_SUBDIRECTORY, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_DELETE, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_DELETE_CHILD, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_READ_ATTRIBUTES, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_WRITE_ATTRIBUTES, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_READ_EXTATTRIBUTES, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_WRITE_EXTATTRIBUTES, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_READ_SECURITY, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_WRITE_SECURITY, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_CHANGE_OWNER, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, ACL_ENTRY_FILE_INHERIT},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, ACL_ENTRY_DIRECTORY_INHERIT},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, ACL_ENTRY_ONLY_INHERIT},
+    };
+    char root[TEST_PATH_CAP] = {0};
+    bool root_ok = ipc_test_parent_new(root, "mac-acl-bad-anc");
+    ASSERT_TRUE(root_ok);
+
+    size_t case_count = sizeof(forbidden_cases) / sizeof(forbidden_cases[0]);
+    for (size_t index = 0; index < case_count; index++) {
+        char ancestor[TEST_PATH_CAP] = {0};
+        char cache[TEST_PATH_CAP] = {0};
+        struct stat status = {0};
+        int ancestor_written =
+            snprintf(ancestor, sizeof(ancestor), "%s/case-%zu", root, index);
+        int cache_written = snprintf(cache, sizeof(cache), "%s/cache", ancestor);
+        bool dirs_ok = ancestor_written > 0 && ancestor_written < (int)sizeof(ancestor) &&
+                       cache_written > 0 && cache_written < (int)sizeof(cache) &&
+                       mkdir(ancestor, 0750) == 0 && chmod(ancestor, 0750) == 0;
+        int acl_fixture =
+            dirs_ok ? ipc_test_macos_set_acl_entries(ancestor, &forbidden_cases[index], 1) : -1;
+        if (acl_fixture == 0) {
+            (void)rmdir(ancestor);
+            ipc_test_remove_flat_dir(root);
+            SKIP_PLATFORM("macOS fixture filesystem has no extended ACL support");
+        }
+        int entries_before =
+            acl_fixture == 1 ? ipc_test_macos_extended_acl_entry_count(ancestor) : -1;
+        bool rejected = entries_before == 1 && !cbm_daemon_ipc_private_directory_secure(cache);
+        int entries_after = ipc_test_macos_extended_acl_entry_count(ancestor);
+        errno = 0;
+        bool cache_absent = lstat(cache, &status) != 0 && errno == ENOENT;
+
+        (void)rmdir(cache);
+        (void)rmdir(ancestor);
+
+        ASSERT_TRUE(dirs_ok);
+        ASSERT_EQ(acl_fixture, 1);
+        ASSERT_EQ(entries_before, 1);
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(entries_after, entries_before);
+        ASSERT_TRUE(cache_absent);
+    }
+
+    /* Mixed ancestor ACL (deny + traverse + one non-traverse allow) must still fail closed. */
+    static const ipc_test_macos_acl_spec_t mixed_specs[] = {
+        {ACL_EXTENDED_DENY, (acl_permset_mask_t)ACL_DELETE, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, (acl_flag_t)0},
+        {ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_LIST_DIRECTORY, (acl_flag_t)0},
+    };
+    char mixed_ancestor[TEST_PATH_CAP] = {0};
+    char mixed_cache[TEST_PATH_CAP] = {0};
+    struct stat mixed_status = {0};
+    int mixed_written = snprintf(mixed_ancestor, sizeof(mixed_ancestor), "%s/mixed", root);
+    int mixed_cache_written =
+        snprintf(mixed_cache, sizeof(mixed_cache), "%s/cache", mixed_ancestor);
+    bool mixed_ok = mixed_written > 0 && mixed_written < (int)sizeof(mixed_ancestor) &&
+                    mixed_cache_written > 0 && mixed_cache_written < (int)sizeof(mixed_cache) &&
+                    mkdir(mixed_ancestor, 0750) == 0 && chmod(mixed_ancestor, 0750) == 0;
+    int mixed_acl =
+        mixed_ok ? ipc_test_macos_set_acl_entries(mixed_ancestor, mixed_specs,
+                                                  sizeof(mixed_specs) / sizeof(mixed_specs[0]))
+                 : -1;
+    bool mixed_rejected = mixed_acl == 1 && !cbm_daemon_ipc_private_directory_secure(mixed_cache);
+    errno = 0;
+    bool mixed_cache_absent = lstat(mixed_cache, &mixed_status) != 0 && errno == ENOENT;
+
+    (void)rmdir(mixed_cache);
+    (void)rmdir(mixed_ancestor);
+    ipc_test_remove_flat_dir(root);
+
+    ASSERT_TRUE(mixed_ok);
+    ASSERT_EQ(mixed_acl, 1);
+    ASSERT_TRUE(mixed_rejected);
+    ASSERT_TRUE(mixed_cache_absent);
+    PASS();
+}
+
+TEST(daemon_ipc_macos_rejects_traverse_allow_acl_on_target_and_files) {
+    static const char key[] = "dd44ee55ff660011";
+    static const ipc_test_macos_acl_spec_t search_only = {
+        ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, (acl_flag_t)0};
+    char parent[TEST_PATH_CAP] = {0};
+    char cache[TEST_PATH_CAP] = {0};
+    char file_path[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    cbm_daemon_ipc_endpoint_t *endpoint = NULL;
+    cbm_daemon_ipc_startup_lock_t *startup = NULL;
+    cbm_private_lock_directory_t *lock_dir = NULL;
+
+    bool parent_ok = ipc_test_parent_new(parent, "mac-acl-target-search");
+    int cache_written = parent_ok ? snprintf(cache, sizeof(cache), "%s/cache", parent) : -1;
+    int file_written = parent_ok ? snprintf(file_path, sizeof(file_path), "%s/file", parent) : -1;
+    bool paths_ok = cache_written > 0 && cache_written < (int)sizeof(cache) && file_written > 0 &&
+                    file_written < (int)sizeof(file_path) && mkdir(cache, 0700) == 0;
+    int cache_acl = paths_ok ? ipc_test_macos_set_acl_entries(cache, &search_only, 1) : -1;
+    if (cache_acl == 0) {
+        (void)rmdir(cache);
+        ipc_test_remove_flat_dir(parent);
+        SKIP_PLATFORM("macOS fixture filesystem has no extended ACL support");
+    }
+
+    int cache_fd =
+        cache_acl == 1 ? open(cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    bool empty_rejected = cache_fd >= 0 && !cbm_macos_extended_acl_fd_is_empty(cache_fd);
+    cbm_private_file_lock_status_t adopt_status =
+        cache_fd >= 0 ? cbm_private_lock_directory_adopt_posix(cache_fd, cache, &lock_dir)
+                      : CBM_PRIVATE_FILE_LOCK_IO;
+    if (lock_dir) {
+        cbm_private_lock_directory_close(lock_dir);
+    } else if (cache_fd >= 0) {
+        (void)close(cache_fd);
+    }
+
+    /* Regular file with ACL_EXECUTE (same bit as ACL_SEARCH) must be rejected by
+     * the directory ancestor predicate too. */
+    int file_fd = paths_ok ? open(file_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
+    int file_acl = file_fd >= 0 ? ipc_test_macos_set_acl_entries(file_path, &search_only, 1) : -1;
+    bool file_rejected =
+        file_acl == 1 && !cbm_macos_extended_acl_fd_is_deny_or_traverse_only(file_fd);
+    if (file_fd >= 0) {
+        (void)close(file_fd);
+    }
+
+    /* Injecting allow search onto an active runtime_dir must invalidate the endpoint. */
+    if (paths_ok) {
+        endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+    }
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    int runtime_acl = runtime_dir[0] != '\0'
+                          ? ipc_test_macos_set_acl_entries(runtime_dir, &search_only, 1)
+                          : -1;
+    int startup_status =
+        runtime_acl == 1 ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup) : 0;
+
+    cbm_daemon_ipc_startup_lock_release(&startup);
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    (void)unlink(file_path);
+    (void)rmdir(cache);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_TRUE(paths_ok);
+    ASSERT_EQ(cache_acl, 1);
+    ASSERT_TRUE(empty_rejected);
+    ASSERT_EQ(adopt_status, CBM_PRIVATE_FILE_LOCK_UNSAFE);
+    ASSERT_EQ(file_acl, 1);
+    ASSERT_TRUE(file_rejected);
+    ASSERT_EQ(runtime_acl, 1);
+    ASSERT_EQ(startup_status, -1);
+    ASSERT_NULL(startup);
+    PASS();
+}
+
+TEST(daemon_ipc_macos_rejects_group_writable_traverse_ancestor) {
+    static const ipc_test_macos_acl_spec_t search_only = {
+        ACL_EXTENDED_ALLOW, (acl_permset_mask_t)ACL_SEARCH, (acl_flag_t)0};
+    char parent[TEST_PATH_CAP] = {0};
+    char ancestor[TEST_PATH_CAP] = {0};
+    char cache[TEST_PATH_CAP] = {0};
+    struct stat status = {0};
+
+    bool parent_ok = ipc_test_parent_new(parent, "mac-acl-gw-traverse");
+    int ancestor_written =
+        parent_ok ? snprintf(ancestor, sizeof(ancestor), "%s/gw", parent) : -1;
+    int cache_written = parent_ok ? snprintf(cache, sizeof(cache), "%s/cache", ancestor) : -1;
+    bool dirs_ok = ancestor_written > 0 && ancestor_written < (int)sizeof(ancestor) &&
+                   cache_written > 0 && cache_written < (int)sizeof(cache) &&
+                   mkdir(ancestor, 0700) == 0 && chmod(ancestor, 0770) == 0;
+    int acl_fixture = dirs_ok ? ipc_test_macos_set_acl_entries(ancestor, &search_only, 1) : -1;
+    if (acl_fixture == 0) {
+        (void)chmod(ancestor, 0700);
+        (void)rmdir(ancestor);
+        ipc_test_remove_flat_dir(parent);
+        SKIP_PLATFORM("macOS fixture filesystem has no extended ACL support");
+    }
+
+    bool rejected = acl_fixture == 1 && !cbm_daemon_ipc_private_directory_secure(cache);
+    errno = 0;
+    bool cache_absent = lstat(cache, &status) != 0 && errno == ENOENT;
+
+    (void)rmdir(cache);
+    (void)chmod(ancestor, 0700);
+    (void)rmdir(ancestor);
+    ipc_test_remove_flat_dir(parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_TRUE(dirs_ok);
+    ASSERT_EQ(acl_fixture, 1);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(cache_absent);
+    PASS();
+}
 #endif
 
 TEST(daemon_ipc_posix_runtime_and_socket_are_owner_only) {
@@ -4626,6 +4973,10 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_macos_repairs_or_rejects_existing_runtime_mutating_acl);
     RUN_TEST(daemon_ipc_macos_runtime_acl_injection_invalidates_existing_endpoint);
     RUN_TEST(daemon_ipc_macos_lock_acl_injection_invalidates_retained_startup);
+    RUN_TEST(daemon_ipc_macos_allows_traverse_only_ancestor_acl);
+    RUN_TEST(daemon_ipc_macos_rejects_non_traverse_allow_acl_on_ancestor);
+    RUN_TEST(daemon_ipc_macos_rejects_traverse_allow_acl_on_target_and_files);
+    RUN_TEST(daemon_ipc_macos_rejects_group_writable_traverse_ancestor);
 #endif
     RUN_TEST(daemon_ipc_posix_runtime_and_socket_are_owner_only);
     RUN_TEST(daemon_ipc_posix_private_log_creates_first_ever_cache_tree_safely);

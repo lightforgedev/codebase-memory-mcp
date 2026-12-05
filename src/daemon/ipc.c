@@ -1355,7 +1355,7 @@ static bool posix_directory_parent_secure(int directory_fd) {
     struct stat status;
     if (directory_fd < 0 || fstat(directory_fd, &status) != 0 || !S_ISDIR(status.st_mode) ||
         !posix_directory_owner_trusted(status.st_uid) ||
-        !cbm_macos_extended_acl_fd_is_deny_only(directory_fd)) {
+        !cbm_macos_extended_acl_fd_is_deny_or_traverse_only(directory_fd)) {
         return false;
     }
     return (status.st_mode & 0022) == 0 ||
